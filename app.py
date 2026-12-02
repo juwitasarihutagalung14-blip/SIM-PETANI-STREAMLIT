@@ -1,314 +1,409 @@
 import streamlit as st
 import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
+import psycopg2
 import plotly.express as px
-from datetime import timedelta
-
-# ============================================================
-# SIM-PETANI | Dashboard Harga Cabai Merah Besar Sumatera Utara
-# Data awal mengikuti website GitHub Pages yang diberikan.
-# Sumber pada website: BASIS DATA BU JUNITA.
-# Satuan data mentah: Rp ribu/kg, dikalikan 1.000 menjadi Rp/kg.
-# ============================================================
+import plotly.graph_objects as go
 
 st.set_page_config(
-    page_title="SIM-PETANI | Harga Cabai Merah Besar",
+    page_title="SIM-PETANI | Harga Cabai",
     page_icon="🌶️",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    layout="wide"
 )
 
-# Nuansa merah maroon sesuai desain yang dipilih
+CITIES = [
+    "Kota Gunung Sitoli",
+    "Kota Medan",
+    "Kota Padang Sidempuan",
+    "Kota Pematang Siantar",
+    "Kota Sibolga"
+]
+TABLE = "harga_cabai_pusat"
+
 st.markdown("""
 <style>
-:root { --maroon:#8E0A0E; --red:#B10F0F; --coral:#F66B65; --pink:#FBD5D5; }
-.stApp { background:#FDF8F6; color:#3a1517; }
-[data-testid="stSidebar"] { background:#8E0A0E; }
-[data-testid="stSidebar"] * { color:white !important; }
-[data-testid="stSidebar"] [data-baseweb="select"] > div {
-    background:white; color:#8E0A0E;
-}
-[data-testid="stSidebar"] [data-baseweb="select"] input { color:#8E0A0E !important; }
-h1, h2, h3 { color:#8E0A0E; }
+.stApp {background:#FDF8F6;color:#3a1517}
+[data-testid="stSidebar"] {background:#8E0A0E}
+[data-testid="stSidebar"] * {color:white}
+h1,h2,h3 {color:#8E0A0E}
 div[data-testid="stMetric"] {
-    background: white; border:1px solid #E8C4C1;
-    border-radius:13px; padding:14px 16px;
-    box-shadow:0 1px 5px rgba(142,10,14,.08);
+ background:white;border:1px solid #E8C4C1;
+ border-radius:13px;padding:14px
 }
-div[data-testid="stMetricLabel"] { color:#8E0A0E; }
-div[data-testid="stMetricValue"] { color:#B10F0F; }
-.panel {
-    background:white; border:1px solid #E8C4C1; border-radius:13px;
-    padding:15px 18px; margin:7px 0 13px 0;
-    box-shadow:0 1px 5px rgba(142,10,14,.08);
-}
-.insight {
-    background:#FBD5D5; border-left:5px solid #F66B65;
-    border-radius:9px; padding:14px 17px; color:#3a1517;
-}
-.small-note { color:#8E0A0E; font-size:12px; font-style:italic; }
-.sidebar-title { font-size:25px; font-weight:800; line-height:1.1; }
-.sidebar-sub { font-size:13px; opacity:.85; margin-bottom:18px; }
-hr { border-color:#B10F0F; }
 </style>
 """, unsafe_allow_html=True)
 
-# Data sumber: nilai dalam Rp ribu/kg, mingguan Senin 01/12/2025 s.d. 27/07/2026
-RAW = {
-    "Kota Gunung Sitoli": "193,75 100 77,5 72,25 60 67,5 40 42,5 35 36,25 43,75 43,75 45 37,5 32,5 33,75 36,25 30 30 31,25 26,25 35 40 41,25 38,75 42,5 43,75 43,75 51,25 53,75 56,25 52,5 42,5 40 56,25",
-    "Kota Medan": "90 52,6 49,9 37,8 29,2 29,3 22,9 22,9 29,6 32,4 37,7 37,5 32,6 26,2 25,2 39,1 35,7 20,8 21,8 21,2 29,1 36,8 33,3 30,4 31,5 64,3 39,9 36,8 44,3 45,1 47,6 36,1 29,2 36,5 44,4",
-    "Kota Padang Sidempuan": "87,5 65 66,5 56 45 46,5 33,5 29 25 41 40 47 47,5 40 30 29 30 25 26 25 26 27,5 30 35 35 37,5 40 39 40 46,5 50 45 40 36 40",
-    "Kota Pematang Siantar": "61,75 61,75 58,75 50 35,75 34 27,25 23 25,75 37,5 37,75 39 39,5 22,75 20,75 33,75 28 19,5 18 18,25 26,5 31 33,25 31,5 30,5 42,25 39 35,25 41,5 38,25 43 34,5 35 29 40,75",
-    "Kota Sibolga": "245 57,5 58,25 41,5 33 33 23,25 21 21,25 28,5 40,25 39,25 40 22,75 22,75 31,5 36 20 19,75 16,5 25,5 27,75 33,25 32,5 28,25 37 33,5 38,5 47,5 46,25 46,5 35 36,25 35,5 48,5",
-}
-FACTOR = 1000
-CITY_DATA = {
-    city: [float(v.replace(",", ".")) * FACTOR for v in values.split()]
-    for city, values in RAW.items()
-}
-DATES = pd.date_range("2025-12-01", periods=35, freq="7D")
-CITIES = list(CITY_DATA.keys())
-AVERAGE_LABEL = "Rata-rata 5 Kota"
+
+def get_connection():
+    return psycopg2.connect(st.secrets["DATABASE_URL"])
+
+
+@st.cache_data(ttl=60)
+def load_data():
+    conn = get_connection()
+    try:
+        return pd.read_sql_query("""
+            SELECT id, tanggal, kabupaten_kota,
+                   komoditas, harga, updated_at
+            FROM public.harga_cabai_pusat
+            WHERE komoditas = 'Cabai merah besar'
+            ORDER BY tanggal, kabupaten_kota
+        """, conn)
+    finally:
+        conn.close()
+
+
+def save_new(date, city, price):
+    conn = get_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO public.harga_cabai_pusat
+                    (tanggal, kabupaten_kota, komoditas, harga, updated_at)
+                    VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                """, (date, city, "Cabai merah besar", price))
+    finally:
+        conn.close()
+    load_data.clear()
+
+
+def update_data(record_id, date, city, price):
+    conn = get_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE public.harga_cabai_pusat
+                    SET tanggal=%s,
+                        kabupaten_kota=%s,
+                        harga=%s,
+                        updated_at=CURRENT_TIMESTAMP
+                    WHERE id=%s
+                """, (date, city, price, record_id))
+    finally:
+        conn.close()
+    load_data.clear()
+
+
+def delete_data(record_id):
+    conn = get_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    DELETE FROM public.harga_cabai_pusat
+                    WHERE id=%s
+                """, (record_id,))
+    finally:
+        conn.close()
+    load_data.clear()
+
 
 def rupiah(value):
-    return "Rp " + f"{int(round(value)):,.0f}".replace(",", ".") 
+    return "Rp " + f"{int(round(value)):,.0f}".replace(",", ".")
+
 
 def percent(value):
-    sign = "+" if value >= 0 else "-"
-    return sign + f"{abs(value)*100:.1f}".replace(".", ",") + "%"
+    return f"{value * 100:+.1f}%".replace(".", ",")
 
-def average_series():
-    return np.mean(np.array([CITY_DATA[c] for c in CITIES]), axis=0)
 
-df = pd.DataFrame(CITY_DATA, index=DATES)
-df.index.name = "Tanggal"
-df[AVERAGE_LABEL] = average_series()
+# Ambil data dari Neon
+try:
+    data = load_data()
+except Exception as e:
+    st.error("Gagal menghubungkan dashboard ke Neon.")
+    st.code(str(e))
+    st.stop()
 
-# Sidebar
+if data.empty:
+    st.warning("Belum ada data harga yang tersedia.")
+    st.stop()
+
+data["tanggal"] = pd.to_datetime(data["tanggal"])
+data["harga"] = pd.to_numeric(data["harga"])
+
+# LOGIN ADMIN
 with st.sidebar:
-    st.markdown('<div class="sidebar-title">🌶️ HARGA CABAI</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sidebar-sub">Merah Besar | Sumatera Utara</div>', unsafe_allow_html=True)
+    st.markdown("## 🌶️ HARGA CABAI")
+    st.markdown("Merah Besar | Sumatera Utara")
     st.markdown("---")
-    st.caption("DATA TERAKHIR")
-    st.markdown(f"### {DATES[-1].strftime('%d %b %Y')}")
-    st.caption(f"{len(DATES)} minggu data tersedia")
+
+    st.markdown("### Login Pengelola")
+    password = st.text_input("Password admin", type="password")
+
+    if password:
+        if password == st.secrets["ADMIN_PASSWORD"]:
+            st.session_state["admin"] = True
+        else:
+            st.session_state["admin"] = False
+            st.error("Password salah.")
+
+    is_admin = st.session_state.get("admin", False)
+
     st.markdown("---")
-    selected_city = st.selectbox("PILIH PASAR (KOTA)", CITIES, index=CITIES.index("Kota Medan"))
+    selected_city = st.selectbox("Pilih Kota", CITIES)
+
     period_name = st.selectbox(
-        "PILIH PERIODE",
-        ["4 Minggu Terakhir", "8 Minggu Terakhir", "12 Minggu Terakhir",
-         "16 Minggu Terakhir", "26 Minggu Terakhir", "Semua Periode"],
-        index=2
+        "Pilih Periode",
+        ["4 Minggu Terakhir", "8 Minggu Terakhir",
+         "12 Minggu Terakhir", "16 Minggu Terakhir",
+         "26 Minggu Terakhir", "Semua Periode"]
     )
-    compare_city = st.selectbox("BANDINGKAN DENGAN", CITIES + [AVERAGE_LABEL], index=len(CITIES))
-    basis = st.selectbox("BASIS HARGA ACUAN", [
-        "Harga Terkini", "Rata-rata Periode", "Rata-rata 4 Minggu Terakhir"
-    ])
-    tolerance = st.selectbox("TOLERANSI PENAWARAN (±)", [0, .01, .02, .03, .05, .07, .10], index=3)
-    st.markdown("---")
-    st.markdown("**INFO PASAR (TERKINI)**")
-    latest_by_city = df.iloc[-1][CITIES].sort_values(ascending=False)
-    st.caption("Kota harga tertinggi")
-    st.markdown(f"**{latest_by_city.index[0]}**")
-    st.caption("Kota harga terendah")
-    st.markdown(f"**{latest_by_city.index[-1]}**")
-    st.caption("Rentang data")
-    st.markdown(f"**{DATES[0].strftime('%d %b %Y')} – {DATES[-1].strftime('%d %b %Y')}**")
-    st.markdown("---")
-    st.markdown(
-        '<div class="small-note">Sumber: BASIS DATA BU JUNITA – harga cabai merah besar pasar tradisional tingkat kab/kota, Sumatera Utara (mingguan). Data awal dalam Rp ribu/kg, dikonversi ke Rp/kg (×1.000).</div>',
-        unsafe_allow_html=True
+
+    compare_city = st.selectbox(
+        "Bandingkan dengan", CITIES + ["Rata-rata 5 Kota"],
+        index=5
     )
+
+# Bentuk data menjadi tabel tanggal x kota
+df = data.pivot_table(
+    index="tanggal",
+    columns="kabupaten_kota",
+    values="harga",
+    aggfunc="mean"
+).sort_index()
+
+for city in CITIES:
+    if city not in df.columns:
+        df[city] = float("nan")
+
+df = df[CITIES]
+df["Rata-rata 5 Kota"] = df[CITIES].mean(axis=1)
+
+if df[selected_city].dropna().empty:
+    st.error("Data untuk kota ini belum tersedia.")
+    st.stop()
 
 period_count = {
-    "4 Minggu Terakhir": 4, "8 Minggu Terakhir": 8,
-    "12 Minggu Terakhir": 12, "16 Minggu Terakhir": 16,
-    "26 Minggu Terakhir": 26, "Semua Periode": len(DATES)
+    "4 Minggu Terakhir": 4,
+    "8 Minggu Terakhir": 8,
+    "12 Minggu Terakhir": 12,
+    "16 Minggu Terakhir": 16,
+    "26 Minggu Terakhir": 26,
+    "Semua Periode": len(df)
 }[period_name]
-start_idx = len(DATES) - period_count
-selected = df[selected_city]
-comparison = df[compare_city]
-period_values = selected.iloc[start_idx:]
-latest = float(selected.iloc[-1])
-previous = float(selected.iloc[-2])
-weekly_change = latest / previous - 1 if previous else 0
-period_average = float(period_values.mean())
-period_min = float(period_values.min())
-period_max = float(period_values.max())
-last_four_avg = float(selected.iloc[-4:].mean())
-reference = latest if basis == "Harga Terkini" else period_average if basis == "Rata-rata Periode" else last_four_avg
-lower_price = reference * (1 - tolerance)
-upper_price = reference * (1 + tolerance)
-volume = 1000
 
-# Header
-st.markdown("# Dashboard Harga Cabai Merah Besar")
-st.markdown(
-    f"<div style='color:#AC2623;font-style:italic;margin-top:-10px'>"
-    f"Informasi harga pasar tradisional tingkat kabupaten/kota di Sumatera Utara"
-    f"</div>", unsafe_allow_html=True
-)
+selected = df[selected_city].dropna()
+period_values = selected.tail(period_count)
+latest = float(selected.iloc[-1])
+previous = float(selected.iloc[-2]) if len(selected) > 1 else latest
+change = latest / previous - 1 if previous else 0
+average = float(period_values.mean())
+minimum = float(period_values.min())
+maximum = float(period_values.max())
+
+reference = average
+lower = reference * 0.97
+upper = reference * 1.03
+
+# HEADER
+st.title("Dashboard Harga Cabai Merah Besar")
+st.caption("Informasi harga pasar tradisional tingkat kabupaten/kota di Sumatera Utara")
 st.markdown("---")
 
-# KPI cards
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Harga Terkini (Rp/kg)", rupiah(latest), f"{DATES[-1].strftime('%d %b %Y')}")
-k2.metric("Perubahan vs Minggu Lalu", percent(weekly_change), "dibanding minggu sebelumnya")
-k3.metric("Rata-rata Periode (Rp/kg)", rupiah(period_average), f"Min {rupiah(period_min)}")
-k4.metric("Rekomendasi Harga Acuan", rupiah(reference), f"Rentang ±{tolerance*100:.0f}%")
+# KPI
+a, b, c, d = st.columns(4)
+a.metric("Harga Terkini", rupiah(latest) + "/kg",
+         selected.index[-1].strftime("%d %b %Y"))
+b.metric("Perubahan Mingguan", percent(change))
+c.metric("Rata-rata Periode", rupiah(average) + "/kg")
+d.metric("Harga Acuan", rupiah(reference) + "/kg")
 
-# Insight
-change_word = "naik" if weekly_change >= 0 else "turun"
-four_week_change = latest / float(selected.iloc[-5]) - 1 if len(selected) >= 5 else 0
-trend = "Naik" if four_week_change > .02 else "Turun" if four_week_change < -.02 else "Stabil"
-z_score = (latest - period_average) / float(period_values.std(ddof=1)) if len(period_values) > 1 and period_values.std(ddof=1) else 0
-position = "di atas kisaran normal" if z_score > 1 else "di bawah kisaran normal" if z_score < -1 else "dalam kisaran normal"
-if z_score > 1:
-    advice = "Harga berada di atas kisaran normal periode ini. Pemasok dapat mempertimbangkan penawaran pada harga pasar atau sedikit di bawahnya agar lebih kompetitif."
-elif z_score < -1:
-    advice = "Harga berada di bawah kisaran normal periode ini. Bandingkan dengan rata-rata periode sebelum menentukan waktu dan harga penawaran."
-else:
-    advice = f"Harga masih {position}. Rentang penawaran berdasarkan toleransi yang dipilih adalah {rupiah(lower_price)}–{rupiah(upper_price)}/kg."
-st.markdown(
-    f"<div class='insight'><b>Analisis singkat:</b> {selected_city} pada "
-    f"{DATES[-1].strftime('%d %B %Y')} tercatat {rupiah(latest)}/kg, "
-    f"{change_word} {percent(abs(weekly_change))} dibanding minggu lalu. "
-    f"Tren empat minggu terakhir cenderung {trend.lower()}. {advice}</div>",
-    unsafe_allow_html=True
-)
-
-# Main charts
-left, right = st.columns([1.35, 1])
-with left:
-    st.markdown("<div class='panel'><h3>Tren Harga Mingguan</h3>", unsafe_allow_html=True)
-    trend_df = df.iloc[start_idx:][[selected_city, compare_city]].reset_index()
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=trend_df["Tanggal"], y=trend_df[selected_city], mode="lines+markers",
-        name=selected_city, line=dict(color="#B10F0F", width=3)
-    ))
-    fig.add_trace(go.Scatter(
-        x=trend_df["Tanggal"], y=trend_df[compare_city], mode="lines",
-        name=compare_city, line=dict(color="#F66B65", width=2)
-    ))
-    fig.update_layout(
-        height=330, margin=dict(l=5,r=5,t=10,b=5),
-        paper_bgcolor="white", plot_bgcolor="white",
-        yaxis_title="Harga (Rp/kg)", legend=dict(orientation="h", y=1.12),
-        font=dict(color="#5A282A"), hovermode="x unified"
-    )
-    fig.update_yaxes(tickformat=",.0f", gridcolor="#F0DCDA")
-    fig.update_xaxes(gridcolor="#F8EEEE")
-    st.plotly_chart(fig, use_container_width=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-with right:
-    st.markdown("<div class='panel'><h3>Perbandingan Harga Antar Kota</h3>", unsafe_allow_html=True)
-    comparison_rows = pd.DataFrame({
-        "Kota": CITIES,
-        "Harga terkini": [df[c].iloc[-1] for c in CITIES],
-        "Rata-rata periode": [df[c].iloc[start_idx:].mean() for c in CITIES],
-    }).sort_values("Harga terkini", ascending=True)
-    fig2 = go.Figure()
-    fig2.add_trace(go.Bar(
-        y=comparison_rows["Kota"].str.replace("Kota ", "", regex=False),
-        x=comparison_rows["Harga terkini"], orientation="h",
-        name="Harga terkini", marker_color="#B10F0F"
-    ))
-    fig2.add_trace(go.Bar(
-        y=comparison_rows["Kota"].str.replace("Kota ", "", regex=False),
-        x=comparison_rows["Rata-rata periode"], orientation="h",
-        name="Rata-rata periode", marker_color="#F66B65"
-    ))
-    fig2.update_layout(
-        barmode="group", height=330, margin=dict(l=5,r=5,t=10,b=5),
-        paper_bgcolor="white", plot_bgcolor="white",
-        xaxis_title="Harga (Rp/kg)", legend=dict(orientation="h", y=1.12),
-        font=dict(color="#5A282A")
-    )
-    fig2.update_xaxes(tickformat=",.0f", gridcolor="#F0DCDA")
-    st.plotly_chart(fig2, use_container_width=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# Weekly percentage changes and monthly averages
-left2, right2 = st.columns(2)
-with left2:
-    st.markdown("<div class='panel'><h3>Perubahan Harga Mingguan (%)</h3>", unsafe_allow_html=True)
-    weekly_pct = selected.pct_change().iloc[start_idx:] * 100
-    colors = ["#2E9E4F" if x >= 0 else "#C62828" for x in weekly_pct.fillna(0)]
-    fig3 = go.Figure(go.Bar(x=weekly_pct.index, y=weekly_pct.values, marker_color=colors))
-    fig3.add_hline(y=0, line_color="#8E0A0E")
-    fig3.update_layout(height=300, margin=dict(l=5,r=5,t=10,b=5),
-                       paper_bgcolor="white", plot_bgcolor="white",
-                       yaxis_title="Perubahan (%)", font=dict(color="#5A282A"))
-    fig3.update_yaxes(gridcolor="#F0DCDA")
-    st.plotly_chart(fig3, use_container_width=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-with right2:
-    st.markdown("<div class='panel'><h3>Rata-rata Harga per Bulan</h3>", unsafe_allow_html=True)
-    monthly = df[[selected_city, AVERAGE_LABEL]].resample("MS").mean().dropna().reset_index()
-    monthly_long = monthly.melt(id_vars="Tanggal", var_name="Seri", value_name="Harga")
-    fig4 = px.bar(monthly_long, x="Tanggal", y="Harga", color="Seri", barmode="group",
-                  color_discrete_map={selected_city:"#B10F0F", AVERAGE_LABEL:"#F66B65"})
-    fig4.update_layout(height=300, margin=dict(l=5,r=5,t=10,b=5),
-                       paper_bgcolor="white", plot_bgcolor="white",
-                       yaxis_title="Harga (Rp/kg)", font=dict(color="#5A282A"))
-    fig4.update_yaxes(tickformat=",.0f", gridcolor="#F0DCDA")
-    st.plotly_chart(fig4, use_container_width=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-# Offer calculator
-st.markdown("## Kalkulator Penawaran")
-calc1, calc2, calc3 = st.columns([1,1,1])
-with calc1:
-    volume = st.number_input("Volume (kg)", min_value=0, value=1000, step=100)
-with calc2:
-    st.metric("Harga cepat laku", rupiah(lower_price) + "/kg")
-with calc3:
-    st.metric("Harga maksimal", rupiah(upper_price) + "/kg")
 st.info(
-    f"Pasar acuan: **{selected_city}** · Basis: **{basis}** · "
-    f"Harga acuan: **{rupiah(reference)}/kg** · "
-    f"Nilai pada harga acuan untuk {volume:,.0f} kg: **{rupiah(volume*reference)}** · "
-    f"Selisih pada batas bawah: **{rupiah(volume*(reference-lower_price))}**."
+    f"Harga terbaru {selected_city}: **{rupiah(latest)}/kg**. "
+    f"Perubahan dibanding data sebelumnya: **{percent(change)}**. "
+    f"Rentang penawaran acuan: **{rupiah(lower)}–{rupiah(upper)}/kg**."
 )
 
-# Data table
-st.markdown("## Ringkasan Harga Semua Kota")
-summary_rows = []
-for city in CITIES:
-    series = df[city]
-    city_period = series.iloc[start_idx:]
-    current = float(series.iloc[-1])
-    prev = float(series.iloc[-2])
-    change = current / prev - 1 if prev else 0
-    four_change = current / float(series.iloc[-5]) - 1
-    summary_rows.append({
-        "Kota / Pasar": city,
-        "Harga terkini (Rp/kg)": round(current),
-        "Perubahan mingguan": percent(change),
-        "Rata-rata periode (Rp/kg)": round(float(city_period.mean())),
-        "Terendah (Rp/kg)": round(float(city_period.min())),
-        "Tertinggi (Rp/kg)": round(float(city_period.max())),
-        "vs Kota terpilih": percent(current/latest-1),
-        "Tren 4 minggu": "Naik" if four_change > .02 else "Turun" if four_change < -.02 else "Stabil",
-    })
-summary = pd.DataFrame(summary_rows)
-st.dataframe(
-    summary.style.format({
-        "Harga terkini (Rp/kg)": "{:,.0f}",
-        "Rata-rata periode (Rp/kg)": "{:,.0f}",
-        "Terendah (Rp/kg)": "{:,.0f}",
-        "Tertinggi (Rp/kg)": "{:,.0f}",
-    }),
-    use_container_width=True, hide_index=True
-)
+# GRAFIK TREN
+st.subheader("Tren Harga Mingguan")
 
-st.markdown(
-    "<div class='small-note'>Catatan: Δ mingguan merupakan perubahan dibanding minggu sebelumnya. "
-    "Baris data dihitung dari data mingguan yang tersedia pada file website awal. "
-    "Data terakhir pada file sumber adalah 27 Juli 2026; dashboard ini belum tersambung otomatis ke Neon.</div>",
-    unsafe_allow_html=True
+trend = df[[selected_city, compare_city]].tail(period_count).dropna(how="all")
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(
+    x=trend.index, y=trend[selected_city],
+    mode="lines+markers", name=selected_city,
+    line=dict(color="#B10F0F", width=3)
+))
+fig.add_trace(go.Scatter(
+    x=trend.index, y=trend[compare_city],
+    mode="lines+markers", name=compare_city,
+    line=dict(color="#F66B65", width=2)
+))
+fig.update_layout(
+    height=350, paper_bgcolor="white",
+    plot_bgcolor="white", yaxis_title="Harga (Rp/kg)",
+    hovermode="x unified"
+)
+st.plotly_chart(fig, use_container_width=True)
+
+# PERBANDINGAN KOTA
+st.subheader("Perbandingan Harga Antar Kota")
+
+comparison = pd.DataFrame({
+    "Kota": CITIES,
+    "Harga terkini": [df[c].dropna().iloc[-1] if df[c].notna().any() else 0 for c in CITIES],
+    "Rata-rata periode": [
+        df[c].dropna().tail(period_count).mean() if df[c].notna().any() else 0
+        for c in CITIES
+    ]
+})
+
+fig2 = px.bar(
+    comparison, x="Harga terkini", y="Kota",
+    orientation="h", color="Harga terkini",
+    color_continuous_scale=["#F66B65", "#8E0A0E"]
+)
+fig2.update_layout(height=350)
+st.plotly_chart(fig2, use_container_width=True)
+
+# PERUBAHAN MINGGUAN
+st.subheader("Perubahan Harga Mingguan (%)")
+weekly = selected.pct_change().tail(period_count) * 100
+fig3 = px.bar(
+    x=weekly.index, y=weekly.values,
+    labels={"x": "Tanggal", "y": "Perubahan (%)"}
+)
+fig3.update_layout(height=300)
+st.plotly_chart(fig3, use_container_width=True)
+
+# RATA-RATA BULANAN
+st.subheader("Rata-rata Harga per Bulan")
+monthly = df[[selected_city, "Rata-rata 5 Kota"]].resample("MS").mean()
+monthly = monthly.reset_index().melt(
+    id_vars="tanggal", var_name="Seri", value_name="Harga"
+)
+fig4 = px.bar(
+    monthly, x="tanggal", y="Harga",
+    color="Seri", barmode="group"
+)
+fig4.update_layout(height=300)
+st.plotly_chart(fig4, use_container_width=True)
+
+# KALKULATOR PENAWARAN
+st.subheader("Kalkulator Penawaran")
+volume = st.number_input("Volume (kg)", min_value=0, value=1000, step=100)
+x, y = st.columns(2)
+x.metric("Harga cepat laku", rupiah(lower) + "/kg")
+y.metric("Harga maksimal", rupiah(upper) + "/kg")
+st.info(f"Nilai pada harga acuan: **{rupiah(volume * reference)}**")
+
+# RINGKASAN SEMUA KOTA
+st.subheader("Ringkasan Harga Semua Kota")
+summary = comparison.copy()
+summary["Perubahan mingguan"] = [
+    percent(
+        (df[c].dropna().iloc[-1] / df[c].dropna().iloc[-2] - 1)
+        if len(df[c].dropna()) > 1 and df[c].dropna().iloc[-2] != 0
+        else 0
+    ) for c in CITIES
+]
+st.dataframe(summary, use_container_width=True, hide_index=True)
+
+# ==================================================
+# MENU PENGELOLAAN DATA - KHUSUS ADMIN
+# ==================================================
+st.markdown("---")
+st.header("Kelola Data Harga Cabai")
+
+if not is_admin:
+    st.warning("Login sebagai admin untuk menambah, mengedit, atau menghapus data.")
+else:
+    tab1, tab2, tab3 = st.tabs([
+        "Tambah Data", "Edit Data", "Hapus Data"
+    ])
+
+    with tab1:
+        st.subheader("Tambah Harga Terbaru")
+        with st.form("form_tambah"):
+            new_date = st.date_input("Tanggal")
+            new_city = st.selectbox("Wilayah", CITIES, key="new_city")
+            new_price = st.number_input(
+                "Harga (Rp/kg)", min_value=1, value=40000, step=500
+            )
+            submit = st.form_submit_button("Simpan Data")
+
+            if submit:
+                try:
+                    save_new(new_date, new_city, new_price)
+                    st.success("Data berhasil disimpan!")
+                    st.rerun()
+                except Exception as e:
+                    st.error("Data gagal disimpan. Periksa apakah tanggal dan wilayah sudah pernah dimasukkan.")
+                    st.code(str(e))
+
+    with tab2:
+        st.subheader("Edit Data Harga")
+        records = data.sort_values("tanggal", ascending=False)
+        options = records["id"].tolist()
+
+        selected_id = st.selectbox(
+            "Pilih data yang ingin diedit",
+            options,
+            format_func=lambda x: (
+                f"ID {x} | "
+                f"{records.loc[records.id == x, 'kabupaten_kota'].iloc[0]} | "
+                f"{records.loc[records.id == x, 'tanggal'].iloc[0].date()} | "
+                f"{rupiah(records.loc[records.id == x, 'harga'].iloc[0])}"
+            )
+        )
+
+        record = records.loc[records.id == selected_id].iloc[0]
+
+        with st.form("form_edit"):
+            edit_date = st.date_input(
+                "Tanggal baru", value=record["tanggal"].date()
+            )
+            edit_city = st.selectbox(
+                "Wilayah baru", CITIES,
+                index=CITIES.index(record["kabupaten_kota"])
+            )
+            edit_price = st.number_input(
+                "Harga baru (Rp/kg)",
+                min_value=1,
+                value=int(record["harga"]),
+                step=500
+            )
+            update = st.form_submit_button("Simpan Perubahan")
+
+            if update:
+                try:
+                    update_data(
+                        selected_id, edit_date, edit_city, edit_price
+                    )
+                    st.success("Data berhasil diperbarui!")
+                    st.rerun()
+                except Exception as e:
+                    st.error("Gagal memperbarui data.")
+                    st.code(str(e))
+
+    with tab3:
+        st.subheader("Hapus Data Harga")
+        records = data.sort_values("tanggal", ascending=False)
+        delete_id = st.selectbox(
+            "Pilih data yang ingin dihapus",
+            records["id"].tolist(),
+            format_func=lambda x: (
+                f"ID {x} | "
+                f"{records.loc[records.id == x, 'kabupaten_kota'].iloc[0]} | "
+                f"{records.loc[records.id == x, 'tanggal'].iloc[0].date()}"
+            )
+        )
+
+        st.warning("Data yang dihapus tidak dapat dikembalikan melalui dashboard.")
+        confirm = st.checkbox("Saya yakin ingin menghapus data ini.")
+
+        if st.button("Hapus Data", disabled=not confirm):
+            try:
+                delete_data(delete_id)
+                st.success("Data berhasil dihapus.")
+                st.rerun()
+            except Exception as e:
+                st.error("Gagal menghapus data.")
+                st.code(str(e))
+
+st.caption(
+    "Sumber data: Neon Database – harga_cabai_pusat. "
+    "Komoditas: Cabai merah besar. Satuan: Rp/kg."
 )
